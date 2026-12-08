@@ -1,0 +1,18 @@
+run started 2026-12-08 08:45:44
+pyrofile env: defaults
+blob=256 MB  block=50 MB  repeat=5  max_concurrency=32
+
+case                        backend      median s    min s     MB/s   vs sdk
+----------------------------------------------------------------------------
+cat_file (full)             azure-sdk       6.412    4.775     39.9    1.00x
+cat_file (full)             pyrofile        3.915    3.452     65.4    1.64x
+cat_file (1 block)          azure-sdk       3.076    2.495     16.3    1.00x
+cat_file (1 block)          pyrofile        1.120    0.950     44.6    2.75x
+read (sequential)           azure-sdk      11.392    8.946     22.5    1.00x
+read (sequential)           pyrofile        7.752    4.003     33.0    1.47x
+pipe_file                   azure-sdk       2.170    2.085    118.0    1.00x
+pipe_file                   pyrofile        1.900    1.698    134.7    1.14x
+put_file                    azure-sdk       2.282    2.106    112.2    1.00x
+put_file                    pyrofile        2.040    1.803    125.5    1.12x
+write (sequential)          azure-sdk       9.086    8.839     28.2    1.00x
+write (sequential)          pyrofile        2.054    1.839    124.6    4.42x

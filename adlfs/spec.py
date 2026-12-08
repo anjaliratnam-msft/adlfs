@@ -9,13 +9,16 @@ import io
 import logging
 import os
 import re
+import shutil
 import typing
 import warnings
 import weakref
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from glob import has_magic
 from typing import List, Optional, Tuple, Union
+from urllib.parse import quote
 from uuid import uuid4
 
 from azure.core.credentials import AzureNamedKeyCredential, AzureSasCredential
@@ -81,6 +84,7 @@ VERSIONED_BLOB_PROPERTIES = [
 ]
 _ROOT_PATH = "/"
 _DEFAULT_BLOCK_SIZE = 50 * 2**20
+_PYROFILE_COPY_CHUNK = 16 * 2**20
 
 _SOCKET_TIMEOUT_DEFAULT = object()
 
@@ -186,6 +190,48 @@ def _file_metadata(metadata: Optional[dict]) -> dict:
     return metadata or {"is_directory": "false"}
 
 
+def _pyrofile_read(url: str, start: int, end: Optional[int]) -> bytes:
+    from pyrofile import PyroFile
+
+    with PyroFile(url, "rb") as f:
+        f.seek(start)
+        return f.read(-1 if end is None else end - start)
+
+
+def _pyrofile_write(url: str, data) -> None:
+    from pyrofile import PyroFile
+
+    if isinstance(data, str):
+        data = data.encode()
+    with PyroFile(url, "wb") as f:
+        f.write(data)
+
+
+def _pyrofile_put(url: str, lpath: str) -> None:
+    from pyrofile import PyroFile
+
+    with open(lpath, "rb") as src, PyroFile(url, "wb") as dst:
+        shutil.copyfileobj(src, dst, length=_PYROFILE_COPY_CHUNK)
+
+
+def _check_pyrofile_write_supported(overwrite: bool, **kwargs) -> None:
+    # pyrofile only does a plain overwriting block-blob upload; refuse anything else
+    # rather than silently changing behavior.
+    unsupported = [k for k, v in kwargs.items() if v is not None]
+    if not overwrite:
+        unsupported.insert(0, "overwrite=False")
+    if unsupported:
+        raise NotImplementedError(
+            f"write_backend='pyrofile' does not support: {', '.join(unsupported)}"
+        )
+
+
+def _is_pyrofile_not_found(err: OSError) -> bool:
+    # pyrofile currently surfaces Azure 404s as a generic OSError("download error: ...")
+    msg = str(err)
+    return "BlobNotFound" in msg or "404" in msg
+
+
 class AzureBlobFileSystem(AsyncFileSystem):
     """
     Access Azure Datalake Gen2 and Azure Storage if it were a file system using Multiprotocol Access
@@ -261,6 +307,15 @@ class AzureBlobFileSystem(AsyncFileSystem):
         after the https://, i.e. "https://{account_host}". This parameter is only
         required for Azure clouds where account urls do not end with "blob.core.windows.net".
         Note that the account_name parameter is still required.
+    read_backend: str
+        Library used for reads: ``"azure-sdk"`` (default) or ``"pyrofile"``.
+        ``"pyrofile"`` requires the optional ``pyrofile`` package.
+    write_backend: str
+        Library used for ``pipe_file``, ``put_file`` and ``open(..., "wb")``:
+        ``"azure-sdk"`` (default) or ``"pyrofile"``. With ``"pyrofile"``, writes
+        always overwrite and do not set blob metadata; passing ``metadata``,
+        ``content_settings``, ``overwrite=False`` or using modes ``"xb"``/``"ab"``
+        raises ``NotImplementedError``.
 
     Pass on to fsspec:
 
@@ -329,6 +384,8 @@ class AzureBlobFileSystem(AsyncFileSystem):
         connection_timeout: Optional[int] = None,
         read_timeout: Optional[int] = None,
         account_host: str = None,
+        read_backend: str = "azure-sdk",
+        write_backend: str = "azure-sdk",
         **kwargs,
     ):
         self.kwargs = kwargs.copy()
@@ -416,6 +473,31 @@ class AzureBlobFileSystem(AsyncFileSystem):
             if batch_size > 0:
                 max_concurrency = batch_size
         self.max_concurrency = max_concurrency
+
+        for name, value in (
+            ("read_backend", read_backend),
+            ("write_backend", write_backend),
+        ):
+            if value not in ("azure-sdk", "pyrofile"):
+                raise ValueError(
+                    f"{name} must be 'azure-sdk' or 'pyrofile', got {value!r}"
+                )
+        self.read_backend = read_backend
+        self.write_backend = write_backend
+        self._pyrofile_executor = None
+        if "pyrofile" in (read_backend, write_backend):
+            try:
+                import pyrofile  # noqa: F401
+            except ImportError as e:
+                raise ImportError(
+                    "read_backend/write_backend='pyrofile' requires the pyrofile package"
+                ) from e
+            # max_workers=None falls back to min(32, os.cpu_count() + 4)
+            self._pyrofile_executor = ThreadPoolExecutor(
+                max_workers=self.max_concurrency,
+                thread_name_prefix="adlfs-pyrofile",
+            )
+            weakref.finalize(self, self._pyrofile_executor.shutdown, wait=False)
 
     @classmethod
     def _strip_protocol(cls, path: str):
@@ -1521,6 +1603,13 @@ class AzureBlobFileSystem(AsyncFileSystem):
         """Set the bytes of given file"""
         if kwargs.pop("mode", "") == "create":
             overwrite = False
+        if self.write_backend == "pyrofile":
+            _check_pyrofile_write_supported(overwrite, **kwargs)
+            container_name, blob, _ = self.split_path(path)
+            url = self._pyrofile_url(container_name, blob, write=True)
+            await self._run_pyrofile(_pyrofile_write, url, value)
+            self.invalidate_cache(self._parent(path))
+            return None
         content_settings = _as_content_settings(kwargs.pop("content_settings", None))
         metadata = _file_metadata(kwargs.pop("metadata", None))
         container_name, path, _ = self.split_path(path)
@@ -1560,6 +1649,10 @@ class AzureBlobFileSystem(AsyncFileSystem):
         else:
             length = None
         container_name, blob, version_id = self.split_path(stripped_path)
+        if self.read_backend == "pyrofile":
+            return await self._pyrofile_cat_file(
+                path, container_name, blob, version_id, start or 0, end
+            )
         async with self.service_client.get_blob_client(
             container=container_name, blob=blob
         ) as bc:
@@ -1678,6 +1771,51 @@ class AzureBlobFileSystem(AsyncFileSystem):
             url = f"{bc.url}?{sas_token}"
         return url
 
+    def _pyrofile_url(self, container, blob, version_id=None, write=False) -> str:
+        # .url already includes the SAS if adlfs was given one; also works for Azurite/custom hosts
+        url = self.service_client.get_blob_client(container=container, blob=blob).url
+        params = []
+        if version_id:
+            params.append(f"versionid={quote(version_id)}")
+        cred = self.service_client.credential
+        if "sig=" not in url and getattr(cred, "account_key", None):
+            # account key / connection string: give pyrofile a short-lived SAS
+            permission = (
+                BlobSasPermissions(create=True, write=True)
+                if write
+                else BlobSasPermissions(read=True)
+            )
+            params.append(
+                generate_blob_sas(
+                    cred.account_name,
+                    container,
+                    blob,
+                    account_key=cred.account_key,
+                    permission=permission,
+                    expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+                    version_id=version_id,
+                )
+            )
+        if params:
+            url += ("&" if "?" in url else "?") + "&".join(params)
+        return url
+
+    async def _run_pyrofile(self, fn, *args):
+        """Run a blocking pyrofile call off the event loop."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._pyrofile_executor, fn, *args)
+
+    async def _pyrofile_cat_file(self, path, container, blob, version_id, start, end):
+        url = self._pyrofile_url(container, blob, version_id)
+        try:
+            return await self._run_pyrofile(_pyrofile_read, url, start, end)
+        except OSError as e:
+            if isinstance(e, FileNotFoundError) or _is_pyrofile_not_found(e):
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), path
+                ) from e
+            raise
+
     def expand_path(self, path, recursive=False, maxdepth=None, skip_noexist=True):
         return sync(
             self.loop, self._expand_path, path, recursive, maxdepth, skip_noexist
@@ -1763,12 +1901,26 @@ class AzureBlobFileSystem(AsyncFileSystem):
 
         if kwargs.pop("mode", "") == "create":
             overwrite = False
-        content_settings = _as_content_settings(kwargs.pop("content_settings", None))
-        metadata = _file_metadata(kwargs.pop("metadata", None))
+        settings_arg = kwargs.pop("content_settings", None)
+        metadata_arg = kwargs.pop("metadata", None)
+        content_settings = _as_content_settings(settings_arg)
+        metadata = _file_metadata(metadata_arg)
         container_name, path, _ = self.split_path(rpath, delimiter=delimiter)
 
         if os.path.isdir(lpath):
             await self._mkdir(rpath)
+        elif self.write_backend == "pyrofile":
+            _check_pyrofile_write_supported(
+                overwrite, metadata=metadata_arg, content_settings=settings_arg, **kwargs
+            )
+            url = self._pyrofile_url(container_name, path, write=True)
+            size = os.path.getsize(lpath)
+            if callback is not None:
+                callback.set_size(size)
+            await self._run_pyrofile(_pyrofile_put, url, lpath)
+            if callback is not None:
+                callback.absolute_update(size)
+            self.invalidate_cache()
         else:
             try:
                 with open(lpath, "rb") as f1:
@@ -2107,6 +2259,15 @@ class AzureBlobFile(AbstractBufferedFile):
             )
 
         else:
+            if self.fs.write_backend == "pyrofile":
+                if self.mode != "wb":
+                    raise NotImplementedError(
+                        f"write_backend='pyrofile' does not support mode {self.mode!r}"
+                    )
+                _check_pyrofile_write_supported(
+                    True, metadata=metadata, content_settings=content_settings
+                )
+            self._pyro_writer = None
             self._metadata = _file_metadata(metadata)
             self._content_settings = _as_content_settings(content_settings)
             self.buffer = io.BytesIO()
@@ -2233,7 +2394,14 @@ class AzureBlobFile(AbstractBufferedFile):
             blob = await stream.readall()
         return blob
 
-    _fetch_range = sync_wrapper(_async_fetch_range)
+    _fetch_range_sdk = sync_wrapper(_async_fetch_range)
+
+    def _fetch_range(self, start: int, end: int = None, **kwargs):
+        if self.fs.read_backend == "pyrofile":
+            # Runs in the caller's thread; pyrofile releases the GIL during I/O.
+            url = self.fs._pyrofile_url(self.container_name, self.blob, self.version_id)
+            return _pyrofile_read(url, start, end)
+        return self._fetch_range_sdk(start, end, **kwargs)
 
     async def _reinitiate_async_upload(self, **kwargs):
         pass
@@ -2250,7 +2418,17 @@ class AzureBlobFile(AbstractBufferedFile):
                         content_settings=self._content_settings,
                     )
 
-    _initiate_upload = sync_wrapper(_async_initiate_upload)
+    _initiate_upload_sdk = sync_wrapper(_async_initiate_upload)
+
+    def _initiate_upload(self):
+        if self.fs.write_backend == "pyrofile":
+            from pyrofile import PyroFile
+
+            # Called from the writer's thread; pyrofile releases the GIL during I/O.
+            url = self.fs._pyrofile_url(self.container_name, self.blob, write=True)
+            self._pyro_writer = PyroFile(url, "wb")
+            return
+        return self._initiate_upload_sdk()
 
     def _get_chunks(self, data):
         start = 0
@@ -2370,7 +2548,15 @@ class AzureBlobFile(AbstractBufferedFile):
     def _get_block_id() -> str:
         return uuid4().hex
 
-    _upload_chunk = sync_wrapper(_async_upload_chunk)
+    _upload_chunk_sdk = sync_wrapper(_async_upload_chunk)
+
+    def _upload_chunk(self, final: bool = False, **kwargs):
+        if self.fs.write_backend == "pyrofile":
+            self._pyro_writer.write(self.buffer.getbuffer())
+            if final:
+                self._pyro_writer.close()  # commits the block list
+            return True
+        return self._upload_chunk_sdk(final=final, **kwargs)
 
     def __del__(self):
         try:
@@ -2383,6 +2569,7 @@ class AzureBlobFile(AbstractBufferedFile):
         state = self.__dict__.copy()
         del state["container_client"]
         del state["loop"]
+        state.pop("_pyro_writer", None)
         return state
 
     def __setstate__(self, state):
